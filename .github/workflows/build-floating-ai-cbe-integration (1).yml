@@ -1,0 +1,385 @@
+name: Build CBE + Floating AI Internal Integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Release tag containing the pinned CBE + Floating AI v2.3 source parts"
+        required: true
+        default: "cbe-floating-ai-internal-v2.3"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cbe-floating-ai-internal-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_BASE: CBE-FloatingAI-Internal-Source-v2.3
+  APKTOOL_VERSION: 3.0.3
+  GRADLE_VERSION: 8.7
+  ANDROID_BUILD_TOOLS: 36.0.0
+  ANDROID_PLATFORM: android-34
+
+jobs:
+  build:
+    name: Build internal CBE + Floating AI package
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v7
+
+      - name: Prepare build evidence directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/source-download" \
+                   "$RUNNER_TEMP/source-extracted" \
+                   "$RUNNER_TEMP/apk-output"
+          : > "$RUNNER_TEMP/build-floating-ai.log"
+          {
+            echo "Build started: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Workflow ref: $GITHUB_REF"
+            echo "Run ID: $GITHUB_RUN_ID"
+          } | tee -a "$RUNNER_TEMP/build-floating-ai.log"
+
+      - name: Download, binary-join, and SHA-256 verify source parts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          : "${SOURCE_TAG:?Select the source Release tag.}"
+          cd "$RUNNER_TEMP/source-download"
+
+          PART0="${SOURCE_BASE}.part0"
+          PART1="${SOURCE_BASE}.part1"
+          gh release download "$SOURCE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$PART0" \
+            --pattern "$PART1" \
+            --dir .
+
+          test -s "$PART0"
+          test -s "$PART1"
+          SIZE0=$(stat -c '%s' "$PART0")
+          SIZE1=$(stat -c '%s' "$PART1")
+          test "$SIZE0" -le 29000000
+          test "$SIZE1" -le 29000000
+
+          printf '%s  %s\n' \
+            '7850bebfbb7fa1df67e8cc82f0499efecc70cba054a15f4edfb0337245b82fb1' "$PART0" \
+            '16de3eb97afa1ea9e9516e30fc8294391dee46ff6bf0854739bbbc07979fb746' "$PART1" \
+            | sha256sum --check --strict
+
+          SOURCE_ZIP="${SOURCE_BASE}.zip"
+          cat "$PART0" "$PART1" > "$SOURCE_ZIP"
+          SOURCE_ZIP_SHA256=$(sha256sum "$SOURCE_ZIP" | awk '{print $1}')
+          test "$SOURCE_ZIP_SHA256" = '15a37faf62ffd43bc81fea30168e45346084f77fc83b757afbd229a0854f7169'
+          unzip -tq "$SOURCE_ZIP"
+
+          {
+            echo "SOURCE_ZIP=$RUNNER_TEMP/source-download/$SOURCE_ZIP"
+            echo "SOURCE_ZIP_SHA256=$SOURCE_ZIP_SHA256"
+            echo "SOURCE_PART0_SHA256=$(sha256sum "$PART0" | awk '{print $1}')"
+            echo "SOURCE_PART1_SHA256=$(sha256sum "$PART1" | awk '{print $1}')"
+            echo "SOURCE_TAG=$SOURCE_TAG"
+          } >> "$GITHUB_ENV"
+
+          echo "Source part0 bytes: $SIZE0"
+          echo "Source part1 bytes: $SIZE1"
+          echo "Source ZIP SHA-256: $SOURCE_ZIP_SHA256"
+          echo "Binary join and ZIP integrity: PASS"
+
+      - name: Extract source and verify CBE project structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          unzip -q "$SOURCE_ZIP" -d "$RUNNER_TEMP/source-extracted"
+
+          APKTOOL_YML=$(find "$RUNNER_TEMP/source-extracted" -type f \
+            -path '*/decoded/apktool.yml' -print -quit)
+          test -n "$APKTOOL_YML"
+          PROJECT_ROOT=$(dirname "$(dirname "$APKTOOL_YML")")
+
+          REQUIRED=(
+            "$PROJECT_ROOT/decoded/AndroidManifest.xml"
+            "$PROJECT_ROOT/decoded/res/xml/shot_service.xml"
+            "$PROJECT_ROOT/decoded/smali/com/cbt/exam/browser/DevModeLongPressListener.smali"
+            "$PROJECT_ROOT/decoded/smali/com/cbt/exam/browser/DevModeConfigDialog.smali"
+            "$PROJECT_ROOT/decoded/smali/com/cbt/exam/browser/DevModeGate.smali"
+            "$PROJECT_ROOT/decoded/smali/com/cbt/exam/browser/DevModeFloatingLaunchListener.smali"
+            "$PROJECT_ROOT/decoded/smali/com/cbt/exam/browser/FloatingNetworkTapListener.smali"
+            "$PROJECT_ROOT/decoded/smali/com/cbt/exam/browser/ExamActivity.smali"
+            "$PROJECT_ROOT/decoded/smali_classes3/com/cbt/exam/browser/MainActivity.smali"
+            "$PROJECT_ROOT/decoded/smali_classes2/com/cbt/exam/browser/MyApplication.smali"
+            "$PROJECT_ROOT/decoded/res/layout/layout_browser_menu.xml"
+            "$PROJECT_ROOT/floating-ai/settings.gradle.kts"
+            "$PROJECT_ROOT/floating-ai/app/build.gradle.kts"
+            "$PROJECT_ROOT/floating-ai/app/src/main/java/com/floatai/app/MainActivity.kt"
+            "$PROJECT_ROOT/floating-ai/app/src/main/java/com/floatai/app/CbeIntegrationGate.kt"
+            "$PROJECT_ROOT/floating-ai/app/src/main/java/com/floatai/app/CbeIntegrationBridge.kt"
+            "$PROJECT_ROOT/scripts/merge_floatai_smali.sh"
+            "$PROJECT_ROOT/scripts/test_merge_floatai_smali.py"
+            "$PROJECT_ROOT/scripts/validate_integration.py"
+            "$PROJECT_ROOT/README-INTEGRASI.md"
+          )
+          for file in "${REQUIRED[@]}"; do
+            test -f "$file" || { echo "Missing required source: $file"; exit 1; }
+          done
+
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Project root: $PROJECT_ROOT"
+          echo "Required project structure: PASS"
+
+      - name: Validate CBE authorization, original Jaringan tap hook, XML, and features
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          bash -n "$PROJECT_ROOT/scripts/merge_floatai_smali.sh"
+          python3 "$PROJECT_ROOT/scripts/validate_integration.py"
+          python3 "$PROJECT_ROOT/scripts/test_merge_floatai_smali.py"
+
+          python3 - "$PROJECT_ROOT/decoded/AndroidManifest.xml" <<'PYMANIFEST'
+          import sys
+          import xml.etree.ElementTree as ET
+          p = sys.argv[1]
+          root = ET.parse(p).getroot()
+          ns = '{http://schemas.android.com/apk/res/android}'
+          assert root.get('package') == 'com.cbt.exam.browser', 'Unexpected CBE package'
+          app = root.find('application')
+          assert app is not None, 'Missing application element'
+          components = {x.get(ns + 'name'): x for x in app if x.get(ns + 'name')}
+          required = (
+              'com.floatai.app.MainActivity', 'com.floatai.app.CaptureActivity',
+              'com.floatai.app.ReminderReceiver', 'com.floatai.app.SysReceiver',
+              'com.floatai.app.SimJob', 'com.floatai.app.FloatTile',
+              'com.floatai.app.OverlayService', 'com.floatai.app.ShotService')
+          for cls in required:
+              assert cls in components, f'Missing Floating AI component: {cls}'
+          floatai_activities = {name for name, item in components.items()
+                                if name.startswith('com.floatai.app.') and item.tag == 'activity'}
+          assert floatai_activities == {'com.floatai.app.MainActivity', 'com.floatai.app.CaptureActivity'}, \
+              f'Unexpected Floating AI Activity set: {sorted(floatai_activities)}'
+          assert components['com.floatai.app.MainActivity'].get(ns + 'exported') == 'false'
+          assert components['com.floatai.app.OverlayService'].get(ns + 'exported') == 'false'
+          assert components['com.floatai.app.ShotService'].get(ns + 'permission') == 'android.permission.BIND_ACCESSIBILITY_SERVICE'
+          print('CBE package, component declarations, and non-exported Floating AI entry: PASS')
+          PYMANIFEST
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7 for the pinned Floating AI module (AGP 8.5.2)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.7'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Floating AI SDK 34 and APK signing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platforms;${ANDROID_PLATFORM}" \
+            "build-tools;34.0.0" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "platform-tools"
+          test -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/zipalign"
+          test -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner"
+          echo "Floating AI compile platform: ${ANDROID_PLATFORM}"
+          echo "Internal signing tools: build-tools ${ANDROID_BUILD_TOOLS}"
+
+      - name: Build the original Floating AI Kotlin module
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          gradle --no-daemon --stacktrace --console=plain \
+            -p "$PROJECT_ROOT/floating-ai" \
+            :app:assembleDebug
+          FLOATING_AI_APK="$PROJECT_ROOT/floating-ai/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$FLOATING_AI_APK"
+          echo "FLOATING_AI_APK=$FLOATING_AI_APK" >> "$GITHUB_ENV"
+          echo "Floating AI Kotlin module compilation: PASS"
+
+      - name: Download and verify Apktool 3.0.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          curl -fsSL \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar" \
+            -o "$RUNNER_TEMP/apktool.jar"
+          test -s "$RUNNER_TEMP/apktool.jar"
+          java -jar "$RUNNER_TEMP/apktool.jar" --version
+          echo "APKTOOL_JAR=$RUNNER_TEMP/apktool.jar" >> "$GITHUB_ENV"
+
+      - name: Decode Floating AI DEX and native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          java -jar "$APKTOOL_JAR" d -f \
+            -o "$RUNNER_TEMP/floating-ai-decoded" \
+            "$FLOATING_AI_APK"
+          find "$RUNNER_TEMP/floating-ai-decoded" -maxdepth 1 -type d \
+            -name 'smali*' -print -quit | grep -q .
+          echo "Floating AI DEX/native decode: PASS"
+
+      - name: Merge Floating AI DEX and OCR native libraries into CBE
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          bash "$PROJECT_ROOT/scripts/merge_floatai_smali.sh" \
+            "$PROJECT_ROOT/decoded" \
+            "$RUNNER_TEMP/floating-ai-decoded"
+          test -s "$PROJECT_ROOT/decoded/lib/arm64-v8a/libmlkit_google_ocr_pipeline.so"
+          echo "Floating AI DEX and OCR native-library merge: PASS"
+
+      - name: Rebuild integrated CBE APK with Apktool
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          java -jar "$APKTOOL_JAR" b \
+            "$PROJECT_ROOT/decoded" \
+            -o "$RUNNER_TEMP/CBE-FloatingAI-unsigned.apk"
+          test -s "$RUNNER_TEMP/CBE-FloatingAI-unsigned.apk"
+          echo "Integrated CBE APK compilation: PASS"
+
+      - name: Zipalign and sign CBE + Floating AI APK
+        env:
+          INTERNAL_KEYSTORE_BASE64: ${{ secrets.INTERNAL_KEYSTORE_BASE64 }}
+          INTERNAL_KEYSTORE_PASSWORD: ${{ secrets.INTERNAL_KEYSTORE_PASSWORD }}
+          INTERNAL_KEY_ALIAS: ${{ secrets.INTERNAL_KEY_ALIAS }}
+          INTERNAL_KEY_PASSWORD: ${{ secrets.INTERNAL_KEY_PASSWORD }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a "$RUNNER_TEMP/build-floating-ai.log") 2>&1
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          "$BUILD_TOOLS/zipalign" -f -p 4 \
+            "$RUNNER_TEMP/CBE-FloatingAI-unsigned.apk" \
+            "$RUNNER_TEMP/CBE-FloatingAI-aligned.apk"
+          "$BUILD_TOOLS/zipalign" -c -v 4 "$RUNNER_TEMP/CBE-FloatingAI-aligned.apk"
+
+          OUTPUT_APK="$RUNNER_TEMP/apk-output/CBE-FloatingAI-Internal.apk"
+          KEYSTORE="$RUNNER_TEMP/internal-signing.keystore"
+          trap 'rm -f "$KEYSTORE"' EXIT
+
+          if [[ -n "${INTERNAL_KEYSTORE_BASE64:-}" ]]; then
+            : "${INTERNAL_KEYSTORE_PASSWORD:?INTERNAL_KEYSTORE_PASSWORD is required when a keystore is supplied}"
+            : "${INTERNAL_KEY_ALIAS:?INTERNAL_KEY_ALIAS is required when a keystore is supplied}"
+            KEY_PASSWORD_VALUE="${INTERNAL_KEY_PASSWORD:-$INTERNAL_KEYSTORE_PASSWORD}"
+            printf '%s' "$INTERNAL_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            test -s "$KEYSTORE"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE" \
+              --ks-pass "pass:$INTERNAL_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$INTERNAL_KEY_ALIAS" \
+              --key-pass "pass:$KEY_PASSWORD_VALUE" \
+              --out "$OUTPUT_APK" \
+              "$RUNNER_TEMP/CBE-FloatingAI-aligned.apk"
+            SIGNING_MODE="persistent internal keystore (optional GitHub Secrets)"
+            UPDATE_NOTE="The same keystore can sign later builds for in-place updates."
+          else
+            echo "::warning::No internal signing Secrets configured. Creating a temporary CI-only signing key for this build."
+            keytool -genkeypair -v -storetype PKCS12 \
+              -keystore "$KEYSTORE" \
+              -alias cbe-internal-ci \
+              -storepass android -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=CBE Floating AI Internal QA,O=Internal Build,C=ID"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE" \
+              --ks-pass pass:android \
+              --ks-key-alias cbe-internal-ci \
+              --key-pass pass:android \
+              --out "$OUTPUT_APK" \
+              "$RUNNER_TEMP/CBE-FloatingAI-aligned.apk"
+            SIGNING_MODE="temporary CI-only key (no GitHub Secrets required)"
+            UPDATE_NOTE="This key is unique to this workflow run. Uninstall an earlier test APK before installing a later build signed with a different temporary key."
+          fi
+
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUTPUT_APK"
+          BADGING=$("$BUILD_TOOLS/aapt" dump badging "$OUTPUT_APK")
+          printf '%s\n' "$BADGING" | grep -Fq "package: name='com.cbt.exam.browser'"
+
+          APK_SHA=$(sha256sum "$OUTPUT_APK" | awk '{print $1}')
+          cat > "$RUNNER_TEMP/apk-output/BUILD-INFO.txt" <<EOF
+          Build: CBE + Floating AI internal integration
+          Source release tag: $SOURCE_TAG
+          Source part0 SHA-256: $SOURCE_PART0_SHA256
+          Source part1 SHA-256: $SOURCE_PART1_SHA256
+          Source ZIP SHA-256: $SOURCE_ZIP_SHA256
+          Package: com.cbt.exam.browser
+          Floating AI Gradle: $GRADLE_VERSION
+          Floating AI Android platform: $ANDROID_PLATFORM
+          Android Build Tools: $ANDROID_BUILD_TOOLS
+          Apktool: $APKTOOL_VERSION
+          Signing mode: $SIGNING_MODE
+          APK SHA-256: $APK_SHA
+          Build status: compiled, zipaligned, package-checked, and apksigner-verified
+          Install/update note: $UPDATE_NOTE
+          Runtime status: NOT TESTED on a physical Android device by this workflow
+          EOF
+          echo "APK SHA-256: $APK_SHA"
+          echo "Signing mode: $SIGNING_MODE"
+          echo "Integrated APK signing and verification: PASS"
+
+      - name: Collect build log and result report
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/apk-output"
+          mkdir -p "$OUT"
+          if [[ -n "${PROJECT_ROOT:-}" && -f "$PROJECT_ROOT/VALIDATION-REPORT.txt" ]]; then
+            cp "$PROJECT_ROOT/VALIDATION-REPORT.txt" "$OUT/SOURCE-VALIDATION-REPORT.txt"
+          fi
+          if [[ -f "$RUNNER_TEMP/build-floating-ai.log" ]]; then
+            cp "$RUNNER_TEMP/build-floating-ai.log" "$OUT/build-floating-ai.log"
+          fi
+          APK_STATUS="not generated"
+          if [[ -s "$OUT/CBE-FloatingAI-Internal.apk" ]]; then
+            APK_STATUS="generated and signed"
+          fi
+          cat > "$OUT/WORKFLOW-RUN-REPORT.txt" <<EOF
+          Workflow: CBE + Floating AI internal integration
+          GitHub run status: $JOB_STATUS
+          Source tag: ${SOURCE_TAG:-not downloaded}
+          Source ZIP SHA-256: ${SOURCE_ZIP_SHA256:-not calculated}
+          APK status: $APK_STATUS
+          Build log: build-floating-ai.log
+          Runtime status: NOT TESTED on a physical Android device
+          EOF
+
+      - name: Upload APK, build log, and validation reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: CBE-FloatingAI-Internal-v2.3-${{ github.run_number }}
+          path: ${{ runner.temp }}/apk-output/
+          if-no-files-found: warn
+          retention-days: 14
