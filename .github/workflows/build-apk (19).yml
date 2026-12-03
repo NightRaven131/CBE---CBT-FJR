@@ -1,0 +1,301 @@
+name: Build CEB + Floating AI Simulation APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "GitHub Release tag containing the two v2 source parts"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_BASE: CBT-FloatingAI-Integrated-Simulation-Source-v2
+  APKTOOL_VERSION: 2.11.1
+  GRADLE_VERSION: 8.7
+  ANDROID_BUILD_TOOLS: 35.0.0
+
+concurrency:
+  group: ceb-floating-ai-simulation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build internal local-simulation APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v6
+
+      - name: Download source parts from the selected Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/source-download" "$RUNNER_TEMP/source-extracted"
+          cd "$RUNNER_TEMP/source-download"
+
+          PART0="${SOURCE_BASE}.part0"
+          PART1="${SOURCE_BASE}.part1"
+
+          gh release download "$SOURCE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$PART0" \
+            --pattern "$PART1" \
+            --dir .
+
+          test -s "$PART0"
+          test -s "$PART1"
+
+          # These hashes pin the exact v2 source bundle supplied for this build.
+          printf '%s  %s\n' \
+            'f883b1e95455836f7bc9b694a2ebd8cb17b32c77286097eb5b929275f7d6940c' "$PART0" \
+            'f5ff1bd64819f51c94a30ad8092c2efbf756056ffe62bdfd60089b8b2ea41272' "$PART1" \
+            | sha256sum --check --strict
+
+          SIZE0=$(stat -c '%s' "$PART0")
+          SIZE1=$(stat -c '%s' "$PART1")
+          if [[ "$SIZE0" -gt 29000000 || "$SIZE1" -gt 29000000 ]]; then
+            echo "::error::A source part exceeds the 29,000,000-byte upload limit."
+            exit 1
+          fi
+
+          ZIP_NAME="${SOURCE_BASE}.zip"
+          cat "$PART0" "$PART1" > "$ZIP_NAME"
+          printf '%s  %s\n' \
+            'cc58217ef46e79e8b2f5435d55ac561784fa31910202058077b5e907e1e0b314' "$ZIP_NAME" \
+            | sha256sum --check --strict
+
+          unzip -tq "$ZIP_NAME"
+          echo "SOURCE_ZIP=$RUNNER_TEMP/source-download/$ZIP_NAME" >> "$GITHUB_ENV"
+          echo "SOURCE_ZIP_SHA256=cc58217ef46e79e8b2f5435d55ac561784fa31910202058077b5e907e1e0b314" >> "$GITHUB_ENV"
+
+      - name: Extract and locate the integrated project
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q "$SOURCE_ZIP" -d "$RUNNER_TEMP/source-extracted"
+
+          APKTOOL_YML=$(find "$RUNNER_TEMP/source-extracted" -type f -path '*/decoded/apktool.yml' -print -quit)
+          if [[ -z "$APKTOOL_YML" ]]; then
+            echo "::error::Could not find decoded/apktool.yml in the source archive."
+            exit 1
+          fi
+
+          PROJECT_ROOT=$(dirname "$(dirname "$APKTOOL_YML")")
+          REQUIRED=(
+            "$PROJECT_ROOT/decoded/AndroidManifest.xml"
+            "$PROJECT_ROOT/floating-ai/settings.gradle.kts"
+            "$PROJECT_ROOT/floating-ai/app/build.gradle.kts"
+            "$PROJECT_ROOT/scripts/merge_floatai_smali.sh"
+            "$PROJECT_ROOT/scripts/validate_integration.py"
+            "$PROJECT_ROOT/README-INTEGRASI.md"
+          )
+          for file in "${REQUIRED[@]}"; do
+            if [[ ! -f "$file" ]]; then
+              echo "::error::Required integration file is missing: $file"
+              exit 1
+            fi
+          done
+
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Integrated project: $PROJECT_ROOT"
+
+      - name: Validate the simulation-only integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n "$PROJECT_ROOT/scripts/merge_floatai_smali.sh"
+          python3 "$PROJECT_ROOT/scripts/validate_integration.py"
+
+          MANIFEST="$PROJECT_ROOT/decoded/AndroidManifest.xml"
+          python3 - "$MANIFEST" <<'PYMANIFEST'
+          import sys
+          import xml.etree.ElementTree as ET
+          manifest = ET.parse(sys.argv[1]).getroot()
+          android = '{http://schemas.android.com/apk/res/android}'
+          assert manifest.get('package') == 'com.cbt.exam.browser', 'Unexpected package name'
+          app = manifest.find('application')
+          assert app is not None, 'Missing application element'
+          key = 'com.cbt.exam.browser.INTERNAL_TEST_SIGNATURE_EXEMPT'
+          assert any(m.get(android + 'name') == key and m.get(android + 'value') == 'true'
+                     for m in app.findall('meta-data')), 'Internal simulation marker missing or not true'
+          print('Manifest package and internal simulation marker: PASS')
+          PYMANIFEST
+
+          SIMULATOR="$PROJECT_ROOT/floating-ai/app/src/main/java/com/floatai/app/SimulationActivity.kt"
+          grep -Fq 'file:///android_asset/floating_ai_simulation.html' "$SIMULATOR"
+          grep -Fq 'settings.blockNetworkLoads = true' "$SIMULATOR"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.7'
+
+      - name: Set up Android SDK and build-tools
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platforms;android-34" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "platform-tools"
+          echo "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS" >> "$GITHUB_PATH"
+
+      - name: Build Floating AI Kotlin project
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace \
+            -p "$PROJECT_ROOT/floating-ai" \
+            :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/floating-ai-gradle-build.log"
+
+          FLOATING_AI_APK="$PROJECT_ROOT/floating-ai/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$FLOATING_AI_APK"
+          echo "FLOATING_AI_APK=$FLOATING_AI_APK" >> "$GITHUB_ENV"
+
+      - name: Download Apktool 2.11.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar" \
+            -o "$RUNNER_TEMP/apktool.jar"
+          test -s "$RUNNER_TEMP/apktool.jar"
+          java -jar "$RUNNER_TEMP/apktool.jar" --version
+          echo "APKTOOL_JAR=$RUNNER_TEMP/apktool.jar" >> "$GITHUB_ENV"
+
+      - name: Decode Floating AI APK to DEX/Smali
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -jar "$APKTOOL_JAR" d -f \
+            -o "$RUNNER_TEMP/floating-ai-decoded" \
+            "$FLOATING_AI_APK"
+          test -d "$RUNNER_TEMP/floating-ai-decoded/smali" || \
+            test -d "$RUNNER_TEMP/floating-ai-decoded/smali_classes2"
+
+      - name: Merge Floating AI classes into the CBE decoded project
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash "$PROJECT_ROOT/scripts/merge_floatai_smali.sh" \
+            "$PROJECT_ROOT/decoded" \
+            "$RUNNER_TEMP/floating-ai-decoded"
+
+      - name: Build integrated APK with Apktool
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -jar "$APKTOOL_JAR" b \
+            "$PROJECT_ROOT/decoded" \
+            -o "$RUNNER_TEMP/CEB-FloatingAI-unsigned.apk" \
+            2>&1 | tee "$RUNNER_TEMP/apktool-build.log"
+          test -s "$RUNNER_TEMP/CEB-FloatingAI-unsigned.apk"
+
+      - name: Align and sign internal simulation APK
+        env:
+          INTERNAL_KEYSTORE_BASE64: ${{ secrets.INTERNAL_KEYSTORE_BASE64 }}
+          INTERNAL_KEYSTORE_PASSWORD: ${{ secrets.INTERNAL_KEYSTORE_PASSWORD }}
+          INTERNAL_KEY_ALIAS: ${{ secrets.INTERNAL_KEY_ALIAS }}
+          INTERNAL_KEY_PASSWORD: ${{ secrets.INTERNAL_KEY_PASSWORD }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          mkdir -p "$RUNNER_TEMP/apk-output"
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 \
+            "$RUNNER_TEMP/CEB-FloatingAI-unsigned.apk" \
+            "$RUNNER_TEMP/CEB-FloatingAI-aligned.apk"
+          "$BUILD_TOOLS/zipalign" -c -v 4 "$RUNNER_TEMP/CEB-FloatingAI-aligned.apk"
+
+          OUTPUT_APK="$RUNNER_TEMP/apk-output/CEB-FloatingAI-Simulation.apk"
+          if [[ -n "$INTERNAL_KEYSTORE_BASE64" ]]; then
+            : "${INTERNAL_KEYSTORE_PASSWORD:?INTERNAL_KEYSTORE_PASSWORD secret is required}"
+            : "${INTERNAL_KEY_ALIAS:?INTERNAL_KEY_ALIAS secret is required}"
+            KEY_PASSWORD_VALUE="${INTERNAL_KEY_PASSWORD:-$INTERNAL_KEYSTORE_PASSWORD}"
+            printf '%s' "$INTERNAL_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/internal-test.keystore"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$RUNNER_TEMP/internal-test.keystore" \
+              --ks-pass "pass:$INTERNAL_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$INTERNAL_KEY_ALIAS" \
+              --key-pass "pass:$KEY_PASSWORD_VALUE" \
+              --out "$OUTPUT_APK" \
+              "$RUNNER_TEMP/CEB-FloatingAI-aligned.apk"
+            rm -f "$RUNNER_TEMP/internal-test.keystore"
+            SIGNING_MODE="dedicated internal keystore"
+          else
+            echo "::warning::Internal signing secrets are not configured. A temporary debug key will be used; device integrity checks may reject this APK."
+            keytool -genkeypair -v -storetype PKCS12 \
+              -keystore "$RUNNER_TEMP/internal-debug.keystore" \
+              -alias internal-debug \
+              -storepass android -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=CEB Floating AI QA,O=Internal Simulation,C=ID"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$RUNNER_TEMP/internal-debug.keystore" \
+              --ks-pass pass:android \
+              --ks-key-alias internal-debug \
+              --key-pass pass:android \
+              --out "$OUTPUT_APK" \
+              "$RUNNER_TEMP/CEB-FloatingAI-aligned.apk"
+            rm -f "$RUNNER_TEMP/internal-debug.keystore"
+            SIGNING_MODE="temporary debug key"
+          fi
+
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUTPUT_APK"
+          BADGING=$("$BUILD_TOOLS/aapt" dump badging "$OUTPUT_APK")
+          printf '%s\n' "$BADGING" | grep -Fq "package: name='com.cbt.exam.browser'"
+
+          APK_SHA=$(sha256sum "$OUTPUT_APK" | awk '{print $1}')
+          cat > "$RUNNER_TEMP/apk-output/BUILD-INFO.txt" <<EOF
+          Build: CEB + Floating AI Local Simulation
+          Source release tag: $SOURCE_TAG
+          Source ZIP SHA-256: $SOURCE_ZIP_SHA256
+          Package: com.cbt.exam.browser
+          Signing mode: $SIGNING_MODE
+          APK SHA-256: $APK_SHA
+          Build status: APK compiled, aligned, and signature-verified by apksigner
+          Runtime status: NOT TESTED on a physical Android device
+          EOF
+
+          echo "OUTPUT_APK=$OUTPUT_APK" >> "$GITHUB_ENV"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CEB-FloatingAI-Simulation-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/apk-output/CEB-FloatingAI-Simulation.apk
+            ${{ runner.temp }}/apk-output/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CEB-FloatingAI-build-diagnostics-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/floating-ai-gradle-build.log
+            ${{ runner.temp }}/apktool-build.log
+          if-no-files-found: ignore
+          retention-days: 7
